@@ -233,6 +233,89 @@ func readBattery() -> BatteryReading? {
     return BatteryReading(tempC: rawTemp / 100.0, percent: percent, charging: charging)
 }
 
+// MARK: - Total system power (battery telemetry)
+
+/// Whole-system power draw in watts (SoC + display + SSD + everything else), or nil on Macs without a battery.
+func readSystemPower() -> Double? {
+    let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+    guard svc != 0 else { return nil }
+    defer { IOObjectRelease(svc) }
+
+    var props: Unmanaged<CFMutableDictionary>?
+    guard IORegistryEntryCreateCFProperties(svc, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+          let d = props?.takeRetainedValue() as? [String: Any]
+    else { return nil }
+
+    // 1) Power telemetry (reported in mW) – works on battery and on AC
+    if let t = d["PowerTelemetryData"] as? [String: Any],
+       let load = (t["SystemLoad"] as? NSNumber)?.doubleValue, load > 0 {
+        return load / 1000.0
+    }
+
+    // 2) Fallback when running on battery: voltage (mV) x current (mA)
+    let external = (d["ExternalConnected"] as? NSNumber)?.boolValue ?? false
+    if !external,
+       let mv = (d["Voltage"] as? NSNumber)?.doubleValue,
+       let ma = (d["InstantAmperage"] as? NSNumber)?.int64Value {
+        let watts = abs(Double(ma)) * mv / 1_000_000.0
+        return watts > 0 ? watts : nil
+    }
+    return nil
+}
+
+// MARK: - Network speed
+
+final class NetSampler {
+    private var prevIn: UInt64 = 0
+    private var prevOut: UInt64 = 0
+    private var prevTime = Date()
+    private var primed = false
+
+    /// Total bytes in/out across active "en*" interfaces (Wi-Fi, Ethernet).
+    /// Note: these counters are 32-bit, so a wrap-around produces one 0 B/s sample.
+    private func totals() -> (UInt64, UInt64) {
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0, let first = addrs else { return (0, 0) }
+        defer { freeifaddrs(addrs) }
+
+        var rx: UInt64 = 0, tx: UInt64 = 0
+        var p: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = p {
+            let ifa = cur.pointee
+            let name = String(cString: ifa.ifa_name)
+            if let sa = ifa.ifa_addr, sa.pointee.sa_family == UInt8(AF_LINK),
+               (ifa.ifa_flags & UInt32(IFF_UP)) != 0,
+               name.hasPrefix("en"),
+               let data = ifa.ifa_data {
+                let d = data.assumingMemoryBound(to: if_data.self).pointee
+                rx += UInt64(d.ifi_ibytes)
+                tx += UInt64(d.ifi_obytes)
+            }
+            p = ifa.ifa_next
+        }
+        return (rx, tx)
+    }
+
+    /// Returns (upload, download) in bytes per second.
+    func read() -> (up: Double, down: Double) {
+        let (rx, tx) = totals()
+        let now = Date()
+        defer { prevIn = rx; prevOut = tx; prevTime = now; primed = true }
+        guard primed else { return (0, 0) }
+        let dt = now.timeIntervalSince(prevTime)
+        guard dt > 0.05 else { return (0, 0) }
+        let down = rx >= prevIn ? Double(rx - prevIn) / dt : 0
+        let up = tx >= prevOut ? Double(tx - prevOut) / dt : 0
+        return (up, down)
+    }
+}
+
+func formatSpeed(_ bytesPerSec: Double) -> String {
+    if bytesPerSec >= 1_000_000 { return String(format: "%.1fMB/s", bytesPerSec / 1_000_000) }
+    if bytesPerSec >= 1_000 { return String(format: "%.0fKB/s", bytesPerSec / 1_000) }
+    return String(format: "%.0fB/s", bytesPerSec)
+}
+
 // MARK: - Model
 
 @MainActor
@@ -244,10 +327,14 @@ final class Monitor: ObservableObject {
     @Published var powerAvailable = true
     @Published var cpuTemp: Double?
     @Published var battery: BatteryReading?
+    @Published var sysPower: Double?
+    @Published var netUp = 0.0
+    @Published var netDown = 0.0
 
     private let cpuSampler = CPUSampler()
     private let powerSampler = PowerSampler()
     private let tempSampler = TempSampler()
+    private let netSampler = NetSampler()
     private var timer: Timer?
 
     init() {
@@ -270,6 +357,10 @@ final class Monitor: ObservableObject {
         }
         cpuTemp = tempSampler.readCPU()
         battery = readBattery()
+        sysPower = readSystemPower()
+        let n = netSampler.read()
+        netUp = n.up
+        netDown = n.down
     }
 }
 
@@ -309,12 +400,34 @@ struct PanelView: View {
 
             Divider()
 
+            Text("Network").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                VStack {
+                    Text("↑ " + formatSpeed(m.netUp))
+                        .font(.system(.body, design: .monospaced)).bold()
+                    Text("Upload").font(.caption2).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                VStack {
+                    Text("↓ " + formatSpeed(m.netDown))
+                        .font(.system(.body, design: .monospaced)).bold()
+                    Text("Download").font(.caption2).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+            }
+
+            Divider()
+
             if m.powerAvailable {
                 Text("Power").font(.caption).foregroundStyle(.secondary)
                 HStack {
                     watt("CPU", m.power.cpu, .orange)
                     watt("GPU", m.power.gpu, .purple)
                     watt("ANE", m.power.ane, .pink)
+                }
+                if let s = m.sysPower {
+                    Text(String(format: "System total: %.1f W", s))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             } else {
                 Text("Power readings unavailable on this Mac.")
@@ -377,9 +490,11 @@ struct SystemMonitorApp: App {
     init() { NSApplication.shared.setActivationPolicy(.accessory) }
 
     private var menuTitle: String {
-        var s = String(format: "CPU %.0f%%  %.1fW", monitor.cpu, monitor.power.cpu + monitor.power.gpu)
-        if let t = monitor.cpuTemp { s += String(format: "  %.0f°", t) }
-        return s
+        // Prefer whole-system power; fall back to the SoC total (CPU + GPU + ANE) if unavailable.
+        let watts = monitor.sysPower ?? (monitor.power.cpu + monitor.power.gpu + monitor.power.ane)
+        return String(format: "CPU %.0f%%  ", monitor.cpu)
+            + "↑\(formatSpeed(monitor.netUp)) ↓\(formatSpeed(monitor.netDown))"
+            + String(format: "  %.1fW", watts)
     }
 
     var body: some Scene {
