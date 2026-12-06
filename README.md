@@ -96,6 +96,4 @@ MenuBarMonitor/
 
 The IOReport approach for reading power without `sudo` is the same technique used by open-source tools such as [macmon](https://github.com/vladkens/macmon).
 
-## License
 
-Add a license of your choice (for example MIT) as a `LICENSE` file.
