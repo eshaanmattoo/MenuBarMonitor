@@ -8,6 +8,7 @@
 import SwiftUI
 import Darwin
 import IOKit
+import Charts
 
 // MARK: - CPU usage
 
@@ -316,6 +317,238 @@ func formatSpeed(_ bytesPerSec: Double) -> String {
     return String(format: "%.0fB/s", bytesPerSec)
 }
 
+// MARK: - Logging (opt-in, off by default)
+
+enum LogMetric: String, CaseIterable, Identifiable {
+    case network, cpu, power
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .network: return "Network"
+        case .cpu: return "CPU"
+        case .power: return "Power"
+        }
+    }
+    var toggleTitle: String {
+        switch self {
+        case .network: return "Log network (top apps)"
+        case .cpu: return "Log CPU (top apps)"
+        case .power: return "Log power (top apps, est.)"
+        }
+    }
+    var chartUnit: String {
+        switch self {
+        case .network: return "Bytes/s"
+        case .cpu: return "CPU %"
+        case .power: return "Watts"
+        }
+    }
+    var csvHeader: String {
+        switch self {
+        case .network: return "bytes_total"
+        case .cpu: return "cpu_seconds"
+        case .power: return "joules_estimated"
+        }
+    }
+}
+
+struct LogPoint: Identifiable {
+    let id = UUID()
+    let t: Date
+    let v: Double
+}
+
+struct SessionLog {
+    let metric: LogMetric
+    let start = Date()
+    var end: Date?
+    var points: [LogPoint] = []
+    /// Cumulative per-app totals: network = bytes, cpu = CPU-seconds, power = joules (estimated)
+    var totals: [String: Double] = [:]
+
+    init(metric: LogMetric) { self.metric = metric }
+
+    var elapsed: Double { (end ?? Date()).timeIntervalSince(start) }
+
+    var top: [(name: String, value: Double)] {
+        totals.sorted { $0.value > $1.value }.prefix(5).map { (name: $0.key, value: $0.value) }
+    }
+
+    mutating func append(total: Double) {
+        points.append(LogPoint(t: Date(), v: total))
+        if points.count > 600 { points.removeFirst(points.count - 600) }   // keep the last ~10 min on the chart
+    }
+
+    func label(for value: Double) -> String {
+        switch metric {
+        case .network: return formatBytes(value)
+        case .cpu: return String(format: "%.0f%% avg", elapsed > 0 ? value / elapsed * 100 : 0)
+        case .power: return String(format: "%.2f W avg", elapsed > 0 ? value / elapsed : 0)
+        }
+    }
+}
+
+func formatBytes(_ b: Double) -> String {
+    if b >= 1_000_000_000 { return String(format: "%.2f GB", b / 1e9) }
+    if b >= 1_000_000 { return String(format: "%.1f MB", b / 1e6) }
+    if b >= 1_000 { return String(format: "%.0f KB", b / 1e3) }
+    return String(format: "%.0f B", b)
+}
+
+func formatDuration(_ s: Double) -> String {
+    let t = Int(s)
+    return String(format: "%d:%02d", t / 60, t % 60)
+}
+
+/// Groups helper processes under their parent app, e.g. "Google Chrome Helper (Renderer)" -> "Google Chrome".
+func appGroupName(_ raw: String) -> String {
+    if let r = raw.range(of: " Helper") {
+        let n = String(raw[..<r.lowerBound])
+        if !n.isEmpty { return n }
+    }
+    return raw
+}
+
+/// Per-app CPU time using libproc. Only processes your user account can inspect are counted.
+final class ProcessCPUSampler {
+    private var prev: [pid_t: Double] = [:]      // cumulative CPU seconds per pid
+    private var names: [pid_t: String] = [:]
+    private var prevTime: Date?
+    private var tb = mach_timebase_info_data_t()
+
+    init() { mach_timebase_info(&tb) }
+
+    func reset() { prev = [:]; prevTime = nil }
+
+    /// Returns CPU-seconds used per app since the previous call, and the elapsed seconds.
+    func read() -> (perApp: [String: Double], dt: Double) {
+        let now = Date()
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else { return ([:], 0) }
+        var pids = [pid_t](repeating: 0, count: Int(count) + 32)
+        let n = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
+        guard n > 0 else { return ([:], 0) }
+
+        // Task times are in mach absolute time units (not nanoseconds) on Apple Silicon
+        let scale = Double(tb.numer) / Double(tb.denom) / 1e9
+        let size = Int32(MemoryLayout<proc_taskinfo>.size)
+
+        var cur: [pid_t: Double] = [:]
+        var perApp: [String: Double] = [:]
+        for pid in pids.prefix(Int(n)) where pid > 0 {
+            var ti = proc_taskinfo()
+            guard proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, size) == size else { continue }
+            let secs = Double(ti.pti_total_user + ti.pti_total_system) * scale
+            cur[pid] = secs
+            if let p = prev[pid], secs > p {
+                perApp[name(for: pid), default: 0] += secs - p
+            }
+        }
+
+        let dt = prevTime.map { now.timeIntervalSince($0) } ?? 0
+        prev = cur
+        prevTime = now
+        names = names.filter { cur[$0.key] != nil }
+        return (dt > 0 ? perApp : [:], dt)
+    }
+
+    private func name(for pid: pid_t) -> String {
+        if let n = names[pid] { return n }
+        var buf = [CChar](repeating: 0, count: 256)
+        proc_name(pid, &buf, UInt32(buf.count))
+        let raw = String(cString: buf)
+        let n = raw.isEmpty ? "pid \(pid)" : appGroupName(raw)
+        names[pid] = n
+        return n
+    }
+}
+
+/// Per-app network usage by streaming the system `nettop` tool (no sudo needed).
+final class NetTopReader {
+    var onSample: (([String: (down: Double, up: Double)]) -> Void)?
+    var onExit: (() -> Void)?
+
+    private var process: Process?
+    private var buffer = ""
+    private var current: [String: (down: Double, up: Double)] = [:]
+    private var skipFirst = true
+    private var stopping = false
+
+    func start() {
+        stop()
+        stopping = false
+        buffer = ""
+        current = [:]
+        skipFirst = true
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
+        // -P per-process rows, -d deltas, -L 0 stream forever, -s 1 one-second interval, -x raw numbers
+        p.arguments = ["-P", "-d", "-L", "0", "-s", "1", "-x", "-J", "bytes_in,bytes_out"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let data = h.availableData
+            guard !data.isEmpty else { return }
+            self?.consume(String(decoding: data, as: UTF8.self))
+        }
+        p.terminationHandler = { [weak self] _ in
+            guard let self, !self.stopping else { return }
+            DispatchQueue.main.async { self.onExit?() }
+        }
+        do {
+            try p.run()
+            process = p
+        } catch {
+            DispatchQueue.main.async { self.onExit?() }
+        }
+    }
+
+    func stop() {
+        stopping = true
+        (process?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+        if process?.isRunning == true { process?.terminate() }
+        process = nil
+    }
+
+    private func consume(_ chunk: String) {
+        buffer += chunk
+        while let nl = buffer.firstIndex(of: "\n") {
+            let line = String(buffer[..<nl])
+            buffer.removeSubrange(...nl)
+            handle(line)
+        }
+    }
+
+    private func handle(_ line: String) {
+        let f = line.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        guard f.count >= 4 else { return }
+        if let down = Double(f[2]), let up = Double(f[3]) {
+            var name = f[1]
+            // nettop names look like "Safari.1234": strip the pid
+            if let dot = name.lastIndex(of: "."), Int(name[name.index(after: dot)...]) != nil {
+                name = String(name[..<dot])
+            }
+            name = appGroupName(name)
+            current[name, default: (0, 0)].down += down
+            current[name, default: (0, 0)].up += up
+        } else {
+            flush()   // a header line marks the start of the next sample
+        }
+    }
+
+    private func flush() {
+        guard !current.isEmpty else { return }
+        let sample = current
+        current = [:]
+        if skipFirst { skipFirst = false; return }   // first sample may be cumulative
+        DispatchQueue.main.async { self.onSample?(sample) }
+    }
+}
+
 // MARK: - Model
 
 @MainActor
@@ -335,6 +568,13 @@ final class Monitor: ObservableObject {
     private let powerSampler = PowerSampler()
     private let tempSampler = TempSampler()
     private let netSampler = NetSampler()
+
+    // Logging (everything below is idle unless the user switches a log on)
+    @Published var logging: Set<LogMetric> = []
+    @Published var sessions: [LogMetric: SessionLog] = [:]
+    @Published var logMessage: String?
+    private let procSampler = ProcessCPUSampler()
+    private let netTop = NetTopReader()
     private var timer: Timer?
 
     init() {
@@ -342,6 +582,96 @@ final class Monitor: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+    }
+
+    // MARK: Logging control
+
+    func setLogging(_ metric: LogMetric, _ on: Bool) {
+        if on {
+            guard !logging.contains(metric) else { return }
+            logging.insert(metric)
+            sessions[metric] = SessionLog(metric: metric)
+            logMessage = nil
+            switch metric {
+            case .network:
+                netTop.onSample = { [weak self] s in Task { @MainActor in self?.recordNetwork(s) } }
+                netTop.onExit = { [weak self] in Task { @MainActor in self?.netTopExited() } }
+                netTop.start()
+            case .cpu, .power:
+                procSampler.reset()
+            }
+        } else {
+            guard logging.contains(metric) else { return }
+            logging.remove(metric)
+            if metric == .network { netTop.stop() }
+            sessions[metric]?.end = Date()
+            if let s = sessions[metric] { saveLog(s) }
+        }
+    }
+
+    private func recordNetwork(_ sample: [String: (down: Double, up: Double)]) {
+        guard logging.contains(.network), var log = sessions[.network] else { return }
+        var total = 0.0
+        for (name, v) in sample {
+            let bytes = v.down + v.up
+            log.totals[name, default: 0] += bytes
+            total += bytes
+        }
+        log.append(total: total)   // samples arrive about once per second, so bytes ≈ bytes/s
+        sessions[.network] = log
+    }
+
+    private func netTopExited() {
+        guard logging.contains(.network) else { return }
+        logging.remove(.network)
+        sessions[.network]?.end = Date()
+        logMessage = "Network logging stopped unexpectedly (nettop exited)."
+    }
+
+    private func logProcessTick() {
+        let (secs, dt) = procSampler.read()
+        guard dt > 0 else { return }
+        let totalSecs = secs.values.reduce(0, +)
+
+        if logging.contains(.cpu), var log = sessions[.cpu] {
+            for (name, s) in secs { log.totals[name, default: 0] += s }
+            log.append(total: totalSecs / dt * 100)
+            sessions[.cpu] = log
+        }
+        if logging.contains(.power), var log = sessions[.power] {
+            // Estimate: split CPU watts by each app's share of CPU time
+            let cpuWatts = power.cpu
+            if totalSecs > 0 {
+                for (name, s) in secs { log.totals[name, default: 0] += s / totalSecs * cpuWatts * dt }
+            }
+            log.append(total: cpuWatts)
+            sessions[.power] = log
+        }
+    }
+
+    func logFolderURL() -> URL? {
+        let fm = FileManager.default
+        guard let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        let dir = base.appendingPathComponent("MenuBarMonitor/Logs", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func openLogFolder() {
+        if let url = logFolderURL() { NSWorkspace.shared.open(url) }
+    }
+
+    private func saveLog(_ log: SessionLog) {
+        guard let dir = logFolderURL() else { return }
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd_HHmmss"
+        let url = dir.appendingPathComponent("\(log.metric.rawValue)-\(f.string(from: log.start)).csv")
+        var csv = "app,\(log.metric.csvHeader)\n"
+        for (name, value) in log.totals.sorted(by: { $0.value > $1.value }) {
+            let escaped = name.replacingOccurrences(of: "\"", with: "\"\"")
+            csv += "\"\(escaped)\",\(value)\n"
+        }
+        try? csv.write(to: url, atomically: true, encoding: .utf8)
     }
 
     private func tick() {
@@ -361,6 +691,7 @@ final class Monitor: ObservableObject {
         let n = netSampler.read()
         netUp = n.up
         netDown = n.down
+        if logging.contains(.cpu) || logging.contains(.power) { logProcessTick() }
     }
 }
 
@@ -386,8 +717,28 @@ struct MeterRow: View {
 
 struct PanelView: View {
     @ObservedObject var m: Monitor
+    @State private var tab = 0
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("", selection: $tab) {
+                Text("Overview").tag(0)
+                Text("Logs").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if tab == 0 { overview } else { LogsView(m: m) }
+
+            Divider()
+            Button("Quit") { NSApplication.shared.terminate(nil) }
+                .keyboardShortcut("q")
+        }
+        .padding(14)
+        .frame(width: 300)
+    }
+
+    private var overview: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("System Monitor").font(.headline)
 
@@ -451,12 +802,7 @@ struct PanelView: View {
                 }
             }
 
-            Divider()
-            Button("Quit") { NSApplication.shared.terminate(nil) }
-                .keyboardShortcut("q")
         }
-        .padding(14)
-        .frame(width: 260)
     }
 
     private func tempView(_ label: String, _ c: Double) -> some View {
@@ -478,6 +824,86 @@ struct PanelView: View {
             Text(label).font(.caption2).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
+    }
+}
+
+struct LogsView: View {
+    @ObservedObject var m: Monitor
+    @State private var selected: LogMetric = .network
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Logging is off until you switch it on.")
+                .font(.caption).foregroundStyle(.secondary)
+
+            ForEach(LogMetric.allCases) { metric in
+                Toggle(metric.toggleTitle, isOn: Binding(
+                    get: { m.logging.contains(metric) },
+                    set: { m.setLogging(metric, $0); selected = metric }
+                ))
+                .toggleStyle(.switch)
+            }
+
+            if let msg = m.logMessage {
+                Text(msg).font(.caption).foregroundStyle(.red)
+            }
+
+            Divider()
+
+            Picker("", selection: $selected) {
+                ForEach(LogMetric.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if let log = m.sessions[selected] {
+                sessionView(log)
+            } else {
+                Text("No \(selected.title.lowercased()) log yet. Switch it on above to start.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Button("Open Logs Folder") { m.openLogFolder() }
+                .font(.caption)
+        }
+    }
+
+    @ViewBuilder
+    private func sessionView(_ log: SessionLog) -> some View {
+        let running = m.logging.contains(log.metric)
+        Text((running ? "Logging… " : "Stopped · saved to CSV · ") + formatDuration(log.elapsed))
+            .font(.caption).foregroundStyle(.secondary)
+
+        if log.points.count > 1 {
+            Chart(log.points) { p in
+                LineMark(x: .value("Time", p.t), y: .value(log.metric.chartUnit, p.v))
+            }
+            .chartYAxisLabel(log.metric.chartUnit)
+            .frame(height: 90)
+        }
+
+        if log.top.isEmpty {
+            Text(running ? "Collecting data…" : "Nothing was recorded.")
+                .font(.caption).foregroundStyle(.secondary)
+        } else {
+            Text("Top apps").font(.caption).foregroundStyle(.secondary)
+            ForEach(Array(log.top.enumerated()), id: \.offset) { _, item in
+                HStack {
+                    Text(item.name).lineLimit(1)
+                    Spacer()
+                    Text(log.label(for: item.value))
+                        .font(.system(.body, design: .monospaced))
+                }
+            }
+        }
+
+        if log.metric == .power {
+            Text("Per-app power is an estimate: CPU watts split by each app's share of CPU time. GPU use isn't attributed.")
+                .font(.caption2).foregroundStyle(.secondary)
+        } else if log.metric == .cpu {
+            Text("Only processes your user account can inspect are counted.")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
     }
 }
 
